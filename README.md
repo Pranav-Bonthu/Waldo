@@ -44,7 +44,7 @@ IoU).
 
 ![Eight steps from a Waldo cut-out and a page to a red box, with a bubble explaining each step](docs/pipeline.svg)
 
-The code for steps 2 to 7 is in `waldo/`, and
+The code for steps 2 to 9 is in `waldo/`, and
 `find_waldo.py` runs them in order. A more technical version of the
 diagram, with the OpenCV names, is in
 [docs/pipeline_detailed.svg](docs/pipeline_detailed.svg).
@@ -97,14 +97,97 @@ per size are kept. After each one is taken, a cut-out-sized window around
 it is blanked out so the next pick is a different place and not the same
 spot shifted by a pixel.
 
-**7. Pick one.** All spots from all sizes and all cut-outs are sorted by
-score. Any spot that overlaps a better one is dropped. The top spot is
-the answer: a box, a score and the size it was found at.
+**7. Let the cut-outs vote.** There are now 16 cut-outs, one per labeled
+page, and they do not all agree. A spot that one cut-out loves is often a
+lookalike. So each cut-out's score map is shifted to line up on the box
+center, the best size is kept at every pixel, and the maps are averaged.
+The average is the "agreement" score: how many standard deviations above
+normal a spot is, on average, across every cut-out. The 25 best spots
+by agreement go on to the next step.
 
-**8. Show it.** The page opens in a window with the guess in red and, if
+**8. Check for stripes.** Waldo's shirt is red and white, so under his
+head there should be rows of red pixels alternating with rows of white
+ones. `waldo/stripes.py` masks the red and the white pixels, counts the
+red-over-white and white-over-red transitions in the box below each
+candidate, and returns the lower of the two densities. That stripe
+score, times a weight, is added to the agreement score and the list is
+re-sorted. The top spot is the answer.
+
+**9. Say how sure.** The final score is printed as a confidence. Below a
+threshold (set from the evaluation below) the program says "not found"
+instead of pointing at its best guess, because on an unseen page the
+best guess at that level is usually a lookalike.
+
+**10. Show it.** The page opens in a window with the guess in red and, if
 the page has a hand-drawn answer, that box in green. The right side of the
 window is the guess zoomed in. The program also prints the box, the score
 and whether the guess was right.
+
+## Results
+
+Leave-one-out over the 18 labeled pages: each page is searched with the
+17 cut-outs from the other pages, and a page counts as a hit when the
+top box overlaps the hand-drawn label by IoU >= 0.5. The full dump,
+with the top ten candidates per page, is in
+[docs/leave_one_out.json](docs/leave_one_out.json).
+
+| Method                                               | Hits       |
+|------------------------------------------------------|------------|
+| Best single cut-out wins (the old step 7)            | 5 / 15     |
+| Cut-outs vote (agreement only)                       | 4 / 15     |
+| Agreement + stripe check, 16 labels                  | 8 / 16     |
+| Agreement + stripe check, 18 labels (what `find_waldo.py` does) | **7 / 18** |
+
+The first two rows were measured before pages 11, 13 and 17 were
+labeled, hence 15. Agreement on its own is not better than the old rule,
+but it puts Waldo in the top ten far more often (11 of 18 pages), and
+the stripe check then lifts him to the top on 7 of them.
+
+Adding the last two cut-outs moved three pages: 8 became a hit, 4 and 6
+dropped to second place. Scores within a few hundredths decide first
+place, so the hit count moves by one or two whenever the set of
+cut-outs changes. Treat it as "about 40 percent", not an exact figure.
+
+| Page | Result | Confidence | Where Waldo ranked |
+|-----:|:------:|-----------:|-------------------:|
+| 1  | hit  | 2.99 | 1 |
+| 2  | miss | 2.70 | 7 |
+| 3  | hit  | 3.37 | 1 |
+| 4  | miss | 2.74 | 2 |
+| 5  | miss | 3.90 | 4 |
+| 6  | miss | 2.64 | 2 |
+| 7  | miss | 2.55 | not in top 10 |
+| 8  | hit  | 3.31 | 1 |
+| 9  | hit  | 2.69 | 1 |
+| 10 | miss | 2.82 | not in top 10 |
+| 11 | hit  | 2.98 | 1 |
+| 12 | hit  | 3.06 | 1 |
+| 13 | miss | 2.75 | not in top 10 |
+| 14 | miss | 3.17 | not in top 10 |
+| 15 | miss | 2.70 | not in top 10 |
+| 17 | miss | 2.67 | not in top 10 |
+| 18 | hit  | 2.99 | 1 |
+| 19 | miss | 2.68 | not in top 10 |
+
+What the misses have in common: on pages 5 and 14 another figure in a
+red and white striped shirt outscored Waldo on stripes (a lookalike,
+which is the point of those pages); on pages 2, 4 and 6 Waldo is in the
+top ten but a lookalike edges him by a few hundredths; and on pages 7,
+10, 13, 15, 17 and 19 Waldo is small, half hidden or seen from an odd
+angle and never makes the top 25 by agreement, so the stripe check never
+sees him. Page 16 has no Waldo, so it is not in the hit count; see the
+confidence note below.
+
+**Confidence.** The "not found" threshold is 2.8. In the test, answers
+above it were right 6 times out of 9 and answers below it were wrong
+8 times out of 9, so a low number is a fair warning that the box is
+probably wrong, while a high number can still be a striped lookalike
+(pages 5 and 14). Page 16, which has no Waldo, is the one
+negative test: the finder reports a figure at 2.87, just over the line,
+so the threshold does not catch a page where he is absent.
+
+A 2800 by 1760 page takes about 30 seconds on a laptop; a 1300 by 950
+page about 8 seconds.
 
 ## Layout
 
@@ -112,9 +195,11 @@ and whether the guess was right.
 find_waldo.py             the one file to run
 waldo/matcher.py          evening out, sliding at many sizes, scoring, box overlap
 waldo/template_mask.py    mask out background and poles in the cut-out
+waldo/stripes.py          red/white stripe score for a candidate box
 waldo/visualize.py        result window with the zoomed side panel
 scripts/label_waldo.py    drag a box around Waldo on a new page
 scripts/make_templates.py cut templates out of the labeled pages
+scripts/evaluate.py       leave-one-out test over every labeled page
 data/original/            full pages (Hey-Waldo dataset, see data/original/SOURCE.md)
 data/labels.json          Waldo's box on each labeled page
 data/templates/           the cut-outs, what the finder knows
@@ -129,13 +214,27 @@ python scripts/make_templates.py         # writes data/templates/5.png
 python find_waldo.py data/original/5.jpg # now searched with all cut-outs
 ```
 
+### Testing it honestly
+
+```bash
+python scripts/evaluate.py                 # every labeled page, leave-one-out
+python scripts/evaluate.py 3 5 --json out.json
+```
+
+Each page is searched with the cut-outs from every *other* page, never
+its own, so the number it prints is what to expect on a page the finder
+has not seen. See [Results](#results).
+
 ## Limits
 
-The finder looks for things that look like the cut-out. It struggles when
+The finder looks for things that look like the cut-outs. It struggles when
 Waldo is mostly hidden, drawn from an unusual angle, or when another
-striped figure is a closer match at some size. The search is also brute
-force, 17 sizes times every pixel times every cut-out, so time grows with
-page size and the number of cut-outs. 
+striped figure is a closer match at some size. The stripe check only
+helps when his shirt is visible under his head. The search is brute
+force, every size times every pixel times every cut-out, so time grows
+with page size and the number of cut-outs; a 2800 by 1760 page takes
+about 30 seconds. Page 16 has no Waldo on it, so 18 of the 19 pages
+are labeled and in the test. 
 
 ## Ethical implications
 

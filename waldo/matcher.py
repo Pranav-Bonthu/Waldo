@@ -15,14 +15,41 @@
        raw peaks are inflated.
     6. Take the best peaks at every size, drop any box that overlaps a
        better-scoring one, and return the top few. Candidate #1 is Waldo.
+
+With several templates (find_waldo_multi, what find_waldo.py uses):
+
+    7. Agreement. Each template's z-scored maps are shifted so they index
+       the box CENTER, the best size is kept per pixel, and the maps are
+       averaged over templates. A lookalike that fools one cut-out does
+       not fool the average; Waldo scores well on all of them.
+    8. Stripes. The top spots are re-scored for red/white stripes under
+       them (waldo/stripes.py) and re-sorted. A score below
+       FOUND_THRESHOLD means "not found".
 """
 
 import cv2
 import numpy as np
 
+from waldo.stripes import stripe_score
 from waldo.template_mask import make_mask
 
-SCALES = np.linspace(0.6, 1.4, 17)
+# 9 sizes from 0.6x to 1.4x. With 16 cut-outs of different sizes voting,
+# finer steps did not change the answer and doubled the time.
+SCALES = np.linspace(0.6, 1.4, 9)
+
+# Second stage: how much the red/white stripe evidence under a candidate
+# counts, added to its agreement score. 0 turns the stage off.
+STRIPE_WEIGHT = 3.0
+
+# How many of the best agreement spots get the stripe check. Waldo was as
+# low as 13th by agreement alone on one test page, so this stays well
+# above the handful of answers that are printed.
+STRIPE_CANDIDATES = 25
+
+# Agreement score below which the best spot is reported as "not found".
+# Set from the leave-one-out run (scripts/evaluate.py): hits score well
+# above it, and a page where Waldo is hidden scores below it.
+FOUND_THRESHOLD = 2.8
 
 
 def preprocess(image_bgr, clahe_clip=2.0, clahe_tile=8, blur_ksize=5, blur_sigma=1.0):
@@ -128,3 +155,116 @@ def find_waldo(scene_bgr, template_bgr, scales=SCALES, top_k=5, use_mask=True):
             candidates.append(p)
 
     return merge(candidates)[:top_k]
+
+
+def _place_center(scores, scene_hw, template_hw):
+    """Spread a score map onto a scene-sized map, indexed by box CENTER.
+
+    matchTemplate indexes by the box's top-left corner, so two templates of
+    different sizes disagree about where the same Waldo is. Shifting each
+    map by half its template puts every template's vote on the same pixel.
+    """
+    H, W = scene_hw
+    h, w = template_hw
+    full = np.full((H, W), -np.inf, dtype=np.float32)
+    full[h // 2:h // 2 + scores.shape[0], w // 2:w // 2 + scores.shape[1]] = scores
+    return full
+
+
+def agreement_map(scene_bgr, templates_bgr, scales=SCALES, use_mask=True):
+    """Average z-score across templates at every box center.
+
+    For each template: z-score every scale's map, center-align it, and keep
+    the best scale per pixel. Then average over templates. A spot that only
+    one template likes (a lookalike) scores low; Waldo, who every template
+    likes, scores high. Returns (map, stats) where stats[(i, scale)] =
+    (mean, std) of that raw map, needed to re-score a window the same way.
+    """
+    scene = preprocess(scene_bgr)
+    H, W = scene.shape[:2]
+    total = np.zeros((H, W), dtype=np.float32)
+    stats = {}
+    n = 0
+    for i, tpl in enumerate(templates_bgr):
+        mask = make_mask(tpl) if use_mask else None
+        best = np.full((H, W), -np.inf, dtype=np.float32)
+        for scale in scales:
+            tpl_bgr, tpl_mask = resize_template(tpl, scale, mask)
+            if tpl_bgr.shape[0] > H or tpl_bgr.shape[1] > W:
+                continue
+            raw = score_map(scene, preprocess(tpl_bgr), tpl_mask)
+            stats[(i, float(scale))] = (float(raw.mean()), float(raw.std()) or 1.0)
+            np.maximum(best, _place_center(zscore(raw), (H, W), tpl_bgr.shape[:2]), out=best)
+        finite = np.isfinite(best)
+        if not finite.any():
+            continue
+        best[~finite] = best[finite].min()
+        total += best
+        n += 1
+    return total / max(n, 1), stats
+
+
+def refine_box(scene_bgr, center, templates_bgr, stats, scales=SCALES, use_mask=True):
+    """Best (box, z) over templates and scales in a small window around a center.
+
+    Pass 1 said WHERE; this says HOW BIG. Each template is slid only inside
+    a window a few templates wide, scored with the same global mean/std as
+    in pass 1 so the z-scores are comparable, and the best box wins.
+    """
+    scene = preprocess(scene_bgr)
+    H, W = scene.shape[:2]
+    cx, cy = center
+    best = None
+    for i, tpl in enumerate(templates_bgr):
+        mask = make_mask(tpl) if use_mask else None
+        for scale in scales:
+            if (i, float(scale)) not in stats:
+                continue
+            tpl_bgr, tpl_mask = resize_template(tpl, scale, mask)
+            h, w = tpl_bgr.shape[:2]
+            x0, y0 = max(0, cx - w), max(0, cy - h)
+            x1, y1 = min(W, cx + w), min(H, cy + h)
+            if y1 - y0 < h or x1 - x0 < w:
+                continue
+            raw = score_map(scene[y0:y1, x0:x1], preprocess(tpl_bgr), tpl_mask)
+            mean, std = stats[(i, float(scale))]
+            z = (raw - mean) / std
+            y, x = np.unravel_index(int(np.argmax(z)), z.shape)
+            if best is None or z[y, x] > best["z"]:
+                best = {"box": [int(x0 + x), int(y0 + y), int(w), int(h)], "z": float(z[y, x]),
+                        "scale": float(scale), "template": i}
+    return best
+
+
+def find_waldo_multi(scene_bgr, templates_bgr, scales=SCALES, top_k=5, use_mask=False,
+                     stripe_weight=STRIPE_WEIGHT):
+    """Search with several templates. Returns the top_k candidates, best first.
+
+    Stage 1: agreement_map picks the spots most templates agree on
+    (score = mean z-score across templates), and refine_box sizes each one.
+    Stage 2: each spot gets stripe_score() for the red/white stripes under
+    it (Waldo's shirt), added with weight stripe_weight, and the list is
+    re-sorted. Each candidate is {box, score, agreement, stripe, scale,
+    template}; "template" is the index of the best-fitting template.
+    use_mask is off by default: masked matching is 4-5x slower and, with
+    many cut-outs voting, did not change the leave-one-out result.
+    """
+    amap, stats = agreement_map(scene_bgr, templates_bgr, scales, use_mask)
+    med_h = int(np.median([t.shape[0] for t in templates_bgr]))
+    med_w = int(np.median([t.shape[1] for t in templates_bgr]))
+    out = []
+    for p in top_peaks(amap, (med_h, med_w), max(top_k, STRIPE_CANDIDATES)):
+        cx, cy = p["box"][0], p["box"][1]  # top_peaks returns the peak pixel as the box origin
+        fit = refine_box(scene_bgr, (cx, cy), templates_bgr, stats, scales, use_mask)
+        if fit is None:
+            continue
+        stripes = stripe_score(scene_bgr, fit["box"])
+        out.append({"box": fit["box"], "score": p["score"] + stripe_weight * stripes,
+                    "agreement": p["score"], "stripe": stripes,
+                    "scale": fit["scale"], "template": fit["template"]})
+    return merge(out)[:top_k]
+
+
+def found(candidate, threshold=FOUND_THRESHOLD):
+    """True when the candidate scores high enough to be called Waldo."""
+    return candidate is not None and candidate["score"] >= threshold
